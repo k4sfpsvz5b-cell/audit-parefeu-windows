@@ -73,6 +73,24 @@ function Test-ExposePublic($regle) {
     return ($p -eq "Any" -or $p -match "Public")
 }
 
+# Renvoie ACTIVÉ, DÉSACTIVÉ ou INCONNU (lecture impossible, valeur absente ou inattendue).
+function Get-EtatRegistre([string]$chemin, [string]$nom, [int]$valeurActive) {
+    try { $valeur = (Get-ItemProperty $chemin -ErrorAction Stop).$nom } catch { return "INCONNU" }
+    if ($valeur -isnot [int] -or $valeur -notin 0, 1) { return "INCONNU" }
+    if ($valeur -eq $valeurActive) { return "ACTIVÉ" }
+    return "DÉSACTIVÉ"
+}
+
+# Relit la regle dans Windows : DESACTIVEE, ACTIVE ou INCONNU.
+function Get-EtatRegle([string]$nom) {
+    try { $relues = @(Get-NetFirewallRule -Name $nom -ErrorAction Stop) } catch { return "INCONNU" }
+    # Comparaison en texte : dans le module NetSecurity, False vaut 2 et non 0.
+    $etats = @($relues | ForEach-Object { "$($_.Enabled)" })
+    if ($etats -contains "True") { return "ACTIVE" }
+    if ($etats.Count -gt 0 -and @($etats -ne "False").Count -eq 0) { return "DESACTIVEE" }
+    return "INCONNU"
+}
+
 $Rapport = New-Object System.Collections.Generic.List[string]
 function Write-Ligne([string]$texte, [string]$couleur = "Gray") {
     Write-Host $texte -ForegroundColor $couleur
@@ -128,18 +146,23 @@ Write-Ligne ""
 # 3. Bureau a distance et Assistance a distance (parametres systeme)
 # ---------------------------------------------------------------------------
 Write-Ligne "[3] Acces a distance" "White"
-$rdp = (Get-ItemProperty "HKLM:\System\CurrentControlSet\Control\Terminal Server" -ErrorAction SilentlyContinue).fDenyTSConnections
-if ($rdp -eq 0) {
-    Write-Ligne "  !! Bureau a distance (RDP) ACTIVE" "Red"; $Alertes++
+$Inconnus = 0
+$rdp = Get-EtatRegistre "HKLM:\System\CurrentControlSet\Control\Terminal Server" "fDenyTSConnections" 0
+if ($rdp -eq "ACTIVÉ") {
+    Write-Ligne "  !! Bureau a distance (RDP) : ACTIVÉ" "Red"; $Alertes++
+} elseif ($rdp -eq "DÉSACTIVÉ") {
+    Write-Ligne "  OK Bureau a distance (RDP) : DÉSACTIVÉ" "Green"
 } else {
-    Write-Ligne "  OK Bureau a distance (RDP) desactive" "Green"
+    Write-Ligne "  ?? Bureau a distance (RDP) : INCONNU (reglage illisible ou absent, a verifier)" "Yellow"; $Alertes++; $Inconnus++
 }
-$ra = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" -ErrorAction SilentlyContinue).fAllowToGetHelp
-if ($ra -eq 1) {
-    Write-Ligne "  !  Assistance a distance autorisee dans les parametres systeme" "Yellow"
+$ra = Get-EtatRegistre "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" "fAllowToGetHelp" 1
+if ($ra -eq "ACTIVÉ") {
+    Write-Ligne "  !  Assistance a distance : ACTIVÉ dans les parametres systeme" "Yellow"
     Write-Ligne "     (Parametres > Systeme > Informations systeme > Parametres avances > Utilisation a distance)" "Yellow"
+} elseif ($ra -eq "DÉSACTIVÉ") {
+    Write-Ligne "  OK Assistance a distance : DÉSACTIVÉ" "Green"
 } else {
-    Write-Ligne "  OK Assistance a distance non autorisee" "Green"
+    Write-Ligne "  ?? Assistance a distance : INCONNU (reglage illisible ou absent, a verifier)" "Yellow"; $Inconnus++
 }
 Write-Ligne ""
 
@@ -153,13 +176,25 @@ $Publiques = @($Autorisees | Where-Object { Test-ExposePublic $_ })
 Write-Ligne ("  Total : {0} regles | dont {1} actives sur le profil Public" -f $Autorisees.Count, $Publiques.Count)
 
 $csv = Join-Path $DossierSortie "audit_parefeu_regles_$Horodatage.csv"
-$Autorisees |
-    Select-Object DisplayName, DisplayGroup,
-        @{ n = "Profil"; e = { $_.Profile.ToString() } },
-        @{ n = "ExposePublic"; e = { Test-ExposePublic $_ } } |
-    Sort-Object DisplayName |
-    Export-Csv $csv -NoTypeInformation -Encoding UTF8
-Write-Ligne "  Liste complete exportee : $csv"
+$csvEcrit = $false
+if ($PSCmdlet.ShouldProcess($csv, "Exporter la liste des regles")) {
+    try {
+        $Autorisees |
+            Select-Object DisplayName, DisplayGroup,
+                @{ n = "Profil"; e = { $_.Profile.ToString() } },
+                @{ n = "ExposePublic"; e = { Test-ExposePublic $_ } } |
+            Sort-Object DisplayName |
+            Export-Csv $csv -NoTypeInformation -Encoding UTF8 -Confirm:$false -ErrorAction Stop
+        $csvEcrit = Test-Path -LiteralPath $csv
+    } catch {
+        Write-Ligne "  Echec de l'export : $($_.Exception.Message)" "Red"
+    }
+}
+if ($csvEcrit) {
+    Write-Ligne "  Liste complete exportee : $csv"
+} else {
+    Write-Ligne "  Liste complete non exportee" "Yellow"
+}
 Write-Ligne ""
 
 # ---------------------------------------------------------------------------
@@ -192,22 +227,52 @@ if ($Corriger -and $ADesactiver.Count -gt 0) {
     Write-Ligne "[6] Correction" "White"
     $sauvegarde = Join-Path $DossierSortie "sauvegarde_parefeu_$Horodatage.wfw"
 
+    # Aucune regle n'est modifiee tant que cette variable n'est pas passee a $true.
+    $sauvegardeValide = $false
+
     if ($PSCmdlet.ShouldProcess("Pare-feu Windows", "Sauvegarde vers $sauvegarde")) {
-        netsh advfirewall export "$sauvegarde" | Out-Null
-        if (-not (Test-Path $sauvegarde)) {
-            Write-Ligne "  Echec de la sauvegarde : aucune modification effectuee." "Red"
+        $motif = ""
+        if (Test-Path -LiteralPath $sauvegarde) {
+            # Ne pas ecraser une sauvegarde precedente ni la confondre avec la nouvelle.
+            $motif = "le fichier existe deja, relancer dans une minute"
+        } else {
+            try {
+                netsh advfirewall export "$sauvegarde" | Out-Null
+                $codeNetsh = $LASTEXITCODE
+                $fichier = Get-Item -LiteralPath $sauvegarde -ErrorAction SilentlyContinue
+                if ($codeNetsh -ne 0) { $motif = "netsh a renvoye le code $codeNetsh" }
+                elseif (-not $fichier -or $fichier.Length -eq 0) { $motif = "fichier absent ou vide" }
+                else { $sauvegardeValide = $true }
+            } catch {
+                $motif = $_.Exception.Message
+            }
+        }
+        if (-not $sauvegardeValide) {
+            Write-Ligne "  Echec de la sauvegarde : aucune modification effectuee. ($motif)" "Red"
             exit 1
         }
         Write-Ligne "  Sauvegarde : $sauvegarde" "Green"
+    } elseif (-not $WhatIfPreference) {
+        Write-Ligne "  Sauvegarde refusee : aucune modification effectuee." "Yellow"
     }
 
-    foreach ($regle in $ADesactiver) {
-        if ($PSCmdlet.ShouldProcess($regle.DisplayName, "Desactiver la regle")) {
-            Disable-NetFirewallRule -Name $regle.Name
-            Write-Ligne "  Desactivee : $($regle.DisplayName)" "Green"
+    # En simulation, la boucle affiche seulement ce qui serait fait.
+    if ($sauvegardeValide -or $WhatIfPreference) {
+        foreach ($regle in $ADesactiver) {
+            if ($PSCmdlet.ShouldProcess($regle.DisplayName, "Desactiver la regle")) {
+                $erreur = ""
+                try { Disable-NetFirewallRule -Name $regle.Name -ErrorAction Stop } catch { $erreur = " ($($_.Exception.Message))" }
+                switch (Get-EtatRegle $regle.Name) {
+                    "DESACTIVEE" { Write-Ligne "  Desactivee : $($regle.DisplayName)" "Green" }
+                    "ACTIVE"     { Write-Ligne "  ECHEC : $($regle.DisplayName) est toujours active$erreur" "Red" }
+                    default      { Write-Ligne "  INCONNU : $($regle.DisplayName), etat impossible a verifier$erreur" "Yellow" }
+                }
+            }
         }
     }
-    Write-Ligne "  Restauration possible : netsh advfirewall import `"$sauvegarde`"" "Cyan"
+    if ($sauvegardeValide) {
+        Write-Ligne "  Restauration possible : netsh advfirewall import `"$sauvegarde`"" "Cyan"
+    }
     Write-Ligne ""
 }
 elseif ($ADesactiver.Count -gt 0) {
@@ -220,10 +285,25 @@ elseif ($ADesactiver.Count -gt 0) {
 # ---------------------------------------------------------------------------
 # Synthese
 # ---------------------------------------------------------------------------
-$couleurBilan = if ($Alertes -eq 0) { "Green" } else { "Yellow" }
+$couleurBilan = if ($Alertes -eq 0 -and $Inconnus -eq 0) { "Green" } else { "Yellow" }
 Write-Ligne "=== BILAN : $Alertes point(s) d'attention ===" $couleurBilan
+if ($Inconnus -gt 0) {
+    Write-Ligne "Attention : $Inconnus reglage(s) INCONNU(S), a verifier manuellement. Ne pas les considerer comme securises." "Yellow"
+}
 Write-Ligne "Rappel : le pare-feu reduit la surface d'attaque, mais seules les mises a jour corrigent les failles."
 
 $txt = Join-Path $DossierSortie "audit_parefeu_$Horodatage.txt"
-$Rapport | Out-File $txt -Encoding UTF8
-Write-Host "Rapport enregistre : $txt" -ForegroundColor Cyan
+$txtEcrit = $false
+if ($PSCmdlet.ShouldProcess($txt, "Enregistrer le rapport")) {
+    try {
+        $Rapport | Out-File $txt -Encoding UTF8 -Confirm:$false -ErrorAction Stop
+        $txtEcrit = Test-Path -LiteralPath $txt
+    } catch {
+        Write-Host "Echec de l'enregistrement : $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+if ($txtEcrit) {
+    Write-Host "Rapport enregistre : $txt" -ForegroundColor Cyan
+} else {
+    Write-Host "Rapport non enregistre" -ForegroundColor Yellow
+}

@@ -12,9 +12,11 @@ Des outils d'IA permettent désormais de trouver et d'exploiter des failles logi
 |---|---|---|
 | 1 | Profils du pare-feu (Domaine / Privé / Public) | un profil est désactivé ou autorise l'entrant par défaut |
 | 2 | Catégorie du réseau connecté | (information) Public = le plus restrictif |
-| 3 | Bureau à distance (RDP) et Assistance à distance | RDP est activé |
+| 3 | Bureau à distance (RDP) et Assistance à distance | RDP est ACTIVÉ ou INCONNU |
 | 4 | Règles entrantes d'autorisation | export CSV complet + nombre de règles exposées en Public |
 | 5 | Règles à risque | Assistance à distance, Teredo, AllJoyn, DIAL, Media Foundation, Wi-Fi Direct en Public |
+
+Pour le contrôle 3, trois états sont possibles : **ACTIVÉ**, **DÉSACTIVÉ** ou **INCONNU** (réglage illisible, absent ou inattendu). Un état INCONNU n'est jamais une bonne nouvelle : il est rappelé dans le bilan et doit être vérifié à la main.
 
 ## Utilisation
 
@@ -41,18 +43,32 @@ powershell -ExecutionPolicy Bypass -File .\Audit-ParefeuWindows.ps1
 ## Sécurité et réversibilité
 
 - **Lecture seule par défaut** : rien n'est modifié sans `-Corriger`.
-- **Sauvegarde automatique** avant correction : `sauvegarde_parefeu_<date>.wfw`. Si elle échoue, le script s'arrête.
+- **Sauvegarde automatique** avant correction : `sauvegarde_parefeu_<date>.wfw`. Si elle échoue, est vide ou est refusée avec `-Confirm`, aucune règle n'est modifiée.
 - **Désactivation, jamais suppression** : une règle se réactive avec `Enable-NetFirewallRule`.
+- **Vérification après coup** : chaque règle est relue dans Windows. Le rapport indique `Desactivee`, `ECHEC` (toujours active) ou `INCONNU` (relecture impossible).
 - **Restauration complète** :
   ```powershell
   netsh advfirewall import "<chemin>\sauvegarde_parefeu_<date>.wfw"
   ```
-- Compatible `-WhatIf` (`SupportsShouldProcess`).
+- Compatible `-WhatIf` et `-Confirm` (`SupportsShouldProcess`). En simulation, aucun fichier n'est créé, pas même le rapport.
 
 ## Compatibilité
 
 - Windows 10 / 11, Windows PowerShell 5.1 et PowerShell 7.
 - Motifs de règles en français et en anglais.
+
+## Tests
+
+Les tests utilisent [Pester](https://pester.dev) 5 et des commandes Windows **simulées** : ils ne touchent pas au pare-feu du poste.
+
+```powershell
+Install-Module Pester -MinimumVersion 5.6.1 -Scope CurrentUser -Force -SkipPublisherCheck
+Invoke-Pester .\tests -Output Detailed
+```
+
+À chaque Pull Request, GitHub Actions les lance avec Windows PowerShell 5.1 et PowerShell 7, puis fait un court essai du script sur une machine Windows Server temporaire.
+
+**Limites de ces tests** : ils ne remplacent pas un essai réel du pare-feu sur Windows 10 ou 11. Ils ne couvrent ni la restauration d'une sauvegarde, ni les réglages imposés par une GPO, ni les noms de règles d'un Windows en français. Avant une correction réelle, commencer par `-Corriger -WhatIf`.
 
 ## Compétences mises en œuvre
 
@@ -60,5 +76,6 @@ PowerShell (module `NetSecurity`, `CmdletBinding`, `ShouldProcess`), registre Wi
 
 ## Limites
 
+- L'état RDP et Assistance à distance vient des réglages locaux du registre : une GPO peut imposer une autre valeur, que le script ne lit pas.
 - Ce script ne remplace ni les mises à jour, ni l'antivirus, ni les sauvegardes de données.
 - La liste des règles à risque convient à un **poste personnel**. En entreprise, une GPO peut gérer le pare-feu et écraser ces réglages.

@@ -100,7 +100,14 @@ public class ConsoleSimulee : PSHost {
         (New-Object Text.UTF8Encoding $true))
 
     $script:CommandesSimulees = {
-        function Get-NetFirewallProfile { [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block' } }
+        function Get-NetFirewallProfile {
+            [CmdletBinding()] param()
+            if ($Sim.Profils -eq 'introuvable') { throw 'Commande introuvable' }
+            if ($Sim.Profils -eq 'erreur') { Write-Error 'Acces aux profils refuse'; return }
+            if ($Sim.Profils -eq 'vide') { return }
+            [pscustomobject]@{ Name = 'Public'; Enabled = 'True'; DefaultInboundAction = 'Block' }
+            if ($Sim.Profils -eq 'partielle') { Write-Error 'Lecture interrompue' }
+        }
         function Get-NetConnectionProfile { }
         function Get-NetFirewallRule {
             [CmdletBinding()] param($Name, $Direction, $Enabled, $Action)
@@ -108,12 +115,16 @@ public class ConsoleSimulee : PSHost {
                 $Sim.Appels.Add("relecture $Name")
                 if ($Sim.Relecture -eq 'erreur') { Write-Error 'Relecture refusee'; return }
                 if ($Sim.Relecture -eq 'vide') { return }
+            } else {
+                if ($Sim.Lecture -eq 'introuvable') { throw 'Commande introuvable' }
+                if ($Sim.Lecture -eq 'erreur') { Write-Error 'Acces aux regles refuse'; return }
             }
             foreach ($n in $Sim.Regles.Keys) {
                 if (-not $Name -or $n -eq $Name) {
                     [pscustomobject]@{ Name = $n; DisplayName = "Teredo $n"; DisplayGroup = 'Test'; Profile = 'Any'; Enabled = $Sim.Regles[$n] }
                 }
             }
+            if (-not $Name -and $Sim.Lecture -eq 'partielle') { Write-Error 'Lecture interrompue' }
         }
         function Disable-NetFirewallRule {
             [CmdletBinding()] param($Name)
@@ -145,7 +156,7 @@ public class ConsoleSimulee : PSHost {
         $sim = @{
             Admin = $true; Appels = New-Object Collections.Generic.List[string]
             Regles = [ordered]@{ r1 = [EtatRegle]::True }
-            EchecErreur = @(); EchecSilencieux = @(); Relecture = 'ok'
+            EchecErreur = @(); EchecSilencieux = @(); Relecture = 'ok'; Profils = 'ok'; Lecture = 'ok'
             Netsh = 'ok'; NetshCode = 0; NetshContenu = 'contenu'
             Rdp = 1; Assistance = 0
         }
@@ -272,16 +283,65 @@ Describe 'Lecture du registre' {
     }
 
     It 'Assistance a distance : <Valeur> donne <Etat>' -TestCases @(
-        @{ Valeur = 1; Etat = 'ACTIVÉ' }
-        @{ Valeur = 0; Etat = 'DÉSACTIVÉ' }
-        @{ Valeur = 2; Etat = 'INCONNU' }
-        @{ Valeur = 'erreur'; Etat = 'INCONNU' }
-        @{ Valeur = 'absente'; Etat = 'INCONNU' }
+        @{ Valeur = 1; Etat = 'ACTIVÉ'; Points = 0 }
+        @{ Valeur = 0; Etat = 'DÉSACTIVÉ'; Points = 0 }
+        @{ Valeur = 2; Etat = 'INCONNU'; Points = 1 }
+        @{ Valeur = 'erreur'; Etat = 'INCONNU'; Points = 1 }
+        @{ Valeur = 'absente'; Etat = 'INCONNU'; Points = 1 }
     ) {
         $r = Invoke-Audit @{} @{ Assistance = $Valeur; Regles = @{} }
         $r.Rapport | Should -Match "Assistance a distance : $Etat\b"
+        $r.Rapport | Should -Match "BILAN : $Points point"
         ($r.Rapport -match 'OK Assistance a distance :') | Should -Be ($Etat -eq 'DÉSACTIVÉ')
-        ($r.Rapport -match 'reglage\(s\) INCONNU') | Should -Be ($Etat -eq 'INCONNU')
+        ($r.Rapport -match 'controle\(s\) INCONNU') | Should -Be ($Etat -eq 'INCONNU')
+    }
+}
+
+Describe 'Lecture des regles impossible' {
+    It 'aucun OK, aucun CSV, aucune modification (<Lecture>, <Mode>)' -TestCases @(
+        foreach ($l in @{ Lecture = 'erreur'; Message = 'Acces aux regles refuse' },
+                       @{ Lecture = 'partielle'; Message = 'Lecture interrompue' },
+                       @{ Lecture = 'introuvable'; Message = 'Commande introuvable' }) {
+            @{ Lecture = $l.Lecture; Message = $l.Message; Mode = 'audit'; Parametres = @{} }
+            @{ Lecture = $l.Lecture; Message = $l.Message; Mode = '-Corriger'; Parametres = @{ Corriger = $true } }
+        }
+    ) {
+        $r = Invoke-Audit $Parametres @{ Lecture = $Lecture }
+        Assert-AucuneModification $r
+        $r.Appels.Count | Should -Be 0
+        $r.Rapport | Should -Match "Regles entrantes : INCONNU .*$Message"
+        foreach ($famille in 'Assistance a distance', 'Teredo', 'Routeur AllJoyn', 'Serveur DIAL', 'Media Foundation reseau', 'Wi-Fi Direct \(Public\)') {
+            $r.Rapport | Should -Match "(?m)^  \?\? $famille : INCONNU"
+            $r.Rapport | Should -Not -Match "(?m)^  OK $famille\r?$"
+        }
+        $r.Rapport | Should -Not -Match 'Total :|Liste complete exportee'
+        $r.Rapport | Should -Match 'Liste complete non exportee'
+        @($r.Fichiers | Where-Object { $_ -like '*.csv' }).Count | Should -Be 0
+        $r.Rapport | Should -Match 'BILAN : 1 point'
+        $r.Rapport | Should -Match '1 controle\(s\) INCONNU'
+        ($r.Rapport -match 'Correction impossible : aucune modification effectuee') | Should -Be ($Mode -eq '-Corriger')
+    }
+}
+
+Describe 'Lecture des profils impossible' {
+    It 'donne INCONNU, jamais OK (<Profils>)' -TestCases @(
+        @{ Profils = 'erreur'; Message = 'Acces aux profils refuse' }
+        @{ Profils = 'partielle'; Message = 'Lecture interrompue' }
+        @{ Profils = 'introuvable'; Message = 'Commande introuvable' }
+        @{ Profils = 'vide'; Message = 'aucun profil' }
+    ) {
+        $r = Invoke-Audit @{} @{ Profils = $Profils; Regles = @{} }
+        $r.Rapport | Should -Match "Profils du pare-feu : INCONNU .*$Message"
+        $r.Rapport | Should -Not -Match 'OK +Public'
+        $r.Rapport | Should -Match 'BILAN : 1 point'
+        $r.Rapport | Should -Match '1 controle\(s\) INCONNU'
+    }
+
+    It 'compte chaque controle impossible' {
+        $r = Invoke-Audit @{ Corriger = $true } @{ Profils = 'erreur'; Lecture = 'erreur'; Rdp = 'erreur'; Assistance = 'erreur' }
+        Assert-AucuneModification $r
+        $r.Rapport | Should -Match 'BILAN : 4 point'
+        $r.Rapport | Should -Match '4 controle\(s\) INCONNU'
     }
 }
 

@@ -114,12 +114,18 @@ Write-Ligne "Poste : $env:COMPUTERNAME | Admin : $EstAdmin" "Cyan"
 Write-Ligne ""
 
 $Alertes = 0
+$Inconnus = 0   # controles impossibles a realiser, comptes aussi dans $Alertes
 
 # ---------------------------------------------------------------------------
 # 1. Etat des profils du pare-feu
 # ---------------------------------------------------------------------------
 Write-Ligne "[1] Profils du pare-feu" "White"
-foreach ($profil in Get-NetFirewallProfile) {
+$erreur = "aucun profil renvoye"
+try { $Profils = @(Get-NetFirewallProfile -ErrorAction Stop) } catch { $Profils = @(); $erreur = $_.Exception.Message }
+if ($Profils.Count -eq 0) {
+    Write-Ligne "  ?? Profils du pare-feu : INCONNU (lecture impossible : $erreur)" "Yellow"; $Alertes++; $Inconnus++
+}
+foreach ($profil in $Profils) {
     $ok = $profil.Enabled -and ($profil.DefaultInboundAction -ne "Allow")
     $statut = if ($ok) { "OK " } else { "!! " }
     $couleur = if ($ok) { "Green" } else { "Red" }
@@ -146,7 +152,6 @@ Write-Ligne ""
 # 3. Bureau a distance et Assistance a distance (parametres systeme)
 # ---------------------------------------------------------------------------
 Write-Ligne "[3] Acces a distance" "White"
-$Inconnus = 0
 $rdp = Get-EtatRegistre "HKLM:\System\CurrentControlSet\Control\Terminal Server" "fDenyTSConnections" 0
 if ($rdp -eq "ACTIVÉ") {
     Write-Ligne "  !! Bureau a distance (RDP) : ACTIVÉ" "Red"; $Alertes++
@@ -162,7 +167,7 @@ if ($ra -eq "ACTIVÉ") {
 } elseif ($ra -eq "DÉSACTIVÉ") {
     Write-Ligne "  OK Assistance a distance : DÉSACTIVÉ" "Green"
 } else {
-    Write-Ligne "  ?? Assistance a distance : INCONNU (reglage illisible ou absent, a verifier)" "Yellow"; $Inconnus++
+    Write-Ligne "  ?? Assistance a distance : INCONNU (reglage illisible ou absent, a verifier)" "Yellow"; $Alertes++; $Inconnus++
 }
 Write-Ligne ""
 
@@ -171,13 +176,22 @@ Write-Ligne ""
 # ---------------------------------------------------------------------------
 Write-Ligne "[4] Regles entrantes d'autorisation actives" "White"
 Write-Host "  Lecture des regles (peut prendre 10 a 30 secondes)..." -ForegroundColor DarkGray
-$Autorisees = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow)
+$ReglesLues = $true
+try {
+    $Autorisees = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)
+} catch {
+    # Une lecture partielle est ecartee : elle donnerait un resultat faussement rassurant.
+    $Autorisees = @(); $ReglesLues = $false
+    Write-Ligne "  ?? Regles entrantes : INCONNU (lecture impossible : $($_.Exception.Message))" "Yellow"; $Alertes++; $Inconnus++
+}
 $Publiques = @($Autorisees | Where-Object { Test-ExposePublic $_ })
-Write-Ligne ("  Total : {0} regles | dont {1} actives sur le profil Public" -f $Autorisees.Count, $Publiques.Count)
+if ($ReglesLues) {
+    Write-Ligne ("  Total : {0} regles | dont {1} actives sur le profil Public" -f $Autorisees.Count, $Publiques.Count)
+}
 
 $csv = Join-Path $DossierSortie "audit_parefeu_regles_$Horodatage.csv"
 $csvEcrit = $false
-if ($PSCmdlet.ShouldProcess($csv, "Exporter la liste des regles")) {
+if ($ReglesLues -and $PSCmdlet.ShouldProcess($csv, "Exporter la liste des regles")) {
     try {
         $Autorisees |
             Select-Object DisplayName, DisplayGroup,
@@ -204,6 +218,10 @@ Write-Ligne "[5] Regles a risque encore actives" "White"
 $ADesactiver = New-Object System.Collections.Generic.List[object]
 
 foreach ($cat in $ReglesARisque) {
+    if (-not $ReglesLues) {
+        Write-Ligne ("  ?? {0} : INCONNU" -f $cat.Nom) "Yellow"
+        continue
+    }
     $trouvees = @($Autorisees | Where-Object {
         $r = $_
         $correspond = $false
@@ -275,6 +293,11 @@ if ($Corriger -and $ADesactiver.Count -gt 0) {
     }
     Write-Ligne ""
 }
+elseif ($Corriger -and -not $ReglesLues) {
+    Write-Ligne "[6] Correction" "White"
+    Write-Ligne "  Correction impossible : aucune modification effectuee, les regles n'ont pas pu etre lues." "Red"
+    Write-Ligne ""
+}
 elseif ($ADesactiver.Count -gt 0) {
     Write-Ligne "Pour desactiver ces regles (apres sauvegarde automatique) :" "Cyan"
     Write-Ligne "  .\Audit-ParefeuWindows.ps1 -Corriger -WhatIf   (simulation)" "Cyan"
@@ -285,10 +308,10 @@ elseif ($ADesactiver.Count -gt 0) {
 # ---------------------------------------------------------------------------
 # Synthese
 # ---------------------------------------------------------------------------
-$couleurBilan = if ($Alertes -eq 0 -and $Inconnus -eq 0) { "Green" } else { "Yellow" }
+$couleurBilan = if ($Alertes -eq 0) { "Green" } else { "Yellow" }
 Write-Ligne "=== BILAN : $Alertes point(s) d'attention ===" $couleurBilan
 if ($Inconnus -gt 0) {
-    Write-Ligne "Attention : $Inconnus reglage(s) INCONNU(S), a verifier manuellement. Ne pas les considerer comme securises." "Yellow"
+    Write-Ligne "Attention : $Inconnus controle(s) INCONNU(S), a verifier manuellement. Ne pas les considerer comme securises." "Yellow"
 }
 Write-Ligne "Rappel : le pare-feu reduit la surface d'attaque, mais seules les mises a jour corrigent les failles."
 

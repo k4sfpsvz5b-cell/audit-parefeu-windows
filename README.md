@@ -10,13 +10,13 @@ Des outils d'IA permettent désormais de trouver et d'exploiter des failles logi
 
 | # | Contrôle | Alerte si… |
 |---|---|---|
-| 1 | Profils du pare-feu (Domaine / Privé / Public) | un profil est désactivé ou autorise l'entrant par défaut |
+| 1 | Profils du pare-feu (Domaine / Privé / Public) | un profil est désactivé, autorise l'entrant par défaut ou est INCONNU |
 | 2 | Catégorie du réseau connecté | (information) Public = le plus restrictif |
-| 3 | Bureau à distance (RDP) et Assistance à distance | RDP est ACTIVÉ ou INCONNU |
-| 4 | Règles entrantes d'autorisation | export CSV complet + nombre de règles exposées en Public |
+| 3 | Bureau à distance (RDP) et Assistance à distance | RDP est ACTIVÉ, ou l'un des deux est INCONNU |
+| 4 | Règles entrantes d'autorisation | export CSV complet + nombre de règles exposées en Public ; INCONNU si la lecture échoue |
 | 5 | Règles à risque | Assistance à distance, Teredo, AllJoyn, DIAL, Media Foundation, Wi-Fi Direct en Public |
 
-Pour le contrôle 3, trois états sont possibles : **ACTIVÉ**, **DÉSACTIVÉ** ou **INCONNU** (réglage illisible, absent ou inattendu). Un état INCONNU n'est jamais une bonne nouvelle : il est rappelé dans le bilan et doit être vérifié à la main.
+Pour le contrôle 3, trois états sont possibles : **ACTIVÉ**, **DÉSACTIVÉ** ou **INCONNU** (réglage illisible, absent ou inattendu). Si Windows ne permet pas de lire les profils ou les règles, le résultat est aussi INCONNU, sans CSV ni correction dans le cas des règles. Un état INCONNU n'est jamais une bonne nouvelle : il compte comme point d'attention et doit être vérifié à la main.
 
 ## Utilisation
 
@@ -45,7 +45,7 @@ powershell -ExecutionPolicy Bypass -File .\Audit-ParefeuWindows.ps1
 - **Lecture seule par défaut** : rien n'est modifié sans `-Corriger`.
 - **Sauvegarde automatique** avant correction : `sauvegarde_parefeu_<date>.wfw`. Si elle échoue, est vide ou est refusée avec `-Confirm`, aucune règle n'est modifiée.
 - **Désactivation, jamais suppression** : une règle se réactive avec `Enable-NetFirewallRule`.
-- **Vérification après coup** : chaque règle est relue dans Windows. Le rapport indique `Desactivee`, `ECHEC` (toujours active) ou `INCONNU` (relecture impossible).
+- **Vérification après coup** : chaque règle dont la désactivation a été tentée est relue dans Windows (une règle refusée avec `-Confirm` n'est ni modifiée ni relue). Le rapport indique `Desactivee`, `ECHEC` (toujours active) ou `INCONNU` (relecture impossible).
 - **Restauration complète** :
   ```powershell
   netsh advfirewall import "<chemin>\sauvegarde_parefeu_<date>.wfw"
